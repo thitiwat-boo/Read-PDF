@@ -1,5 +1,4 @@
 import io
-import json
 from datetime import datetime
 from typing import Optional
 
@@ -7,9 +6,10 @@ import pandas as pd
 import streamlit as st
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 from pydantic import BaseModel, Field
 
-# --- 1. กำหนด Pydantic Schema เพื่อบังคับโครงสร้างข้อมูลให้เสถียร ---
+# --- 1. Schema กำหนดโครงสร้างข้อมูล ---
 class AccountingItem(BaseModel):
     doc_type: str = Field(description="ประเภทเอกสาร (ใบกำกับภาษี, ใบเสร็จรับเงิน, ใบแจ้งหนี้, ใบส่งของ, หรือ อื่นๆ)")
     date: str = Field(description="วันที่เอกสาร")
@@ -23,27 +23,24 @@ class AccountingItem(BaseModel):
     total: Optional[float] = Field(default=0.0, description="จำนวนเงินรวมทั้งสิ้น (ตัวเลขเท่านั้น)")
     remark: Optional[str] = Field(default="", description="หมายเหตุ/ลายมือ/ข้อความเขียนเพิ่มเติม")
 
-# รายการเอกสารทั้งหมดใน PDF
 class AccountingDocumentList(BaseModel):
     documents: list[AccountingItem]
 
 
-# --- 2. ตั้งค่าหน้าเว็บ Streamlit ---
+# --- 2. ตั้งค่า Streamlit ---
 st.set_page_config(page_title="Tax Invoice & Receipt Extractor", page_icon="🧾", layout="wide")
 st.title("🧾 PDF Invoice & Receipt Extractor (for Accounting)")
 st.markdown("ระบบอ่านใบกำกับภาษี/ใบเสร็จ/ใบแจ้งหนี้ สกัดข้อมูลหัวบิลและคำอธิบายรายการส่งออก Excel")
 
-# จัดการ State ป้องกันข้อมูลหายเวลาปุ่มดาวน์โหลดทำงาน
 if "extracted_df" not in st.session_state:
     st.session_state.extracted_df = None
 
-# --- 3. แถบข้าง (Sidebar) ---
+# --- 3. Sidebar ---
 with st.sidebar:
     st.header("🔑 เปิดใช้งานระบบ (API Key)")
     api_key = st.text_input("ใส่ Gemini API Key ของคุณ", type="password")
     st.info("หากยังไม่มี API Key ให้ไปขอได้ที่: [aistudio.google.com](https://aistudio.google.com)")
 
-# --- 4. ฟังก์ชัน helper สำหรับ Excel ---
 def to_excel(df_data: pd.DataFrame) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
@@ -51,7 +48,7 @@ def to_excel(df_data: pd.DataFrame) -> bytes:
     return output.getvalue()
 
 
-# --- 5. ส่วนประมวลผล ---
+# --- 4. ส่วนประมวลผลหลัก ---
 if api_key:
     client = genai.Client(api_key=api_key)
     uploaded_file = st.file_uploader("เลือกไฟล์ PDF เอกสารบัญชี (รองรับไฟล์หลายหน้า)", type=["pdf"])
@@ -72,37 +69,47 @@ if api_key:
                     5. ห้ามเดาตัวเลขขึ้นมาเอง ดึงเฉพาะตัวเลขที่ปรากฏจริงบน PDF และแปลงเป็น float ตัวเลขล้วน
                     """
 
-                    # เรียกใช้ Gemini SDK พร้อมกำหนด response_schema
-                    response = client.models.generate_content(
-                        model='gemini-2.5-flash',
-                        contents=[
-                            types.Part.from_bytes(
-                                data=pdf_bytes,
-                                mime_type='application/pdf',
-                            ),
-                            prompt
-                        ],
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=AccountingDocumentList,
-                            temperature=0.1,  # ลด Temp เพื่อความแม่นยำของข้อมูลตัวเลข
-                        )
+                    config = types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=AccountingDocumentList,
+                        temperature=0.1,
                     )
 
-                    # ทำความสะอาด Response และ Parse JSON
-                    clean_text = response.text.strip()
-                    if clean_text.startswith("```"):
-                        clean_text = clean_text.split("\n", 1)[1].rsplit("\n", 1)[0].replace("json", "").strip()
+                    # สลับไปใช้ gemini-1.5-flash อัตโนมัติหากโมเดลหลักติด error 503
+                    try:
+                        response = client.models.generate_content(
+                            model='gemini-2.5-flash',
+                            contents=[
+                                types.Part.from_bytes(data=pdf_bytes, mime_type='application/pdf'),
+                                prompt
+                            ],
+                            config=config
+                        )
+                    except APIError as e:
+                        if e.code == 503:
+                            st.warning("⚠️ โมเดล 2.5-flash มีผู้ใช้งานแน่นหนา กำลังสลับไปใช้ 1.5-flash สำรอง...")
+                            response = client.models.generate_content(
+                                model='gemini-1.5-flash',
+                                contents=[
+                                    types.Part.from_bytes(data=pdf_bytes, mime_type='application/pdf'),
+                                    prompt
+                                ],
+                                config=config
+                            )
+                        else:
+                            raise e
 
-                    parsed_data = json.loads(clean_text)
-                    docs_list = parsed_data.get("documents", [])
-
-                    if docs_list:
+                    # ดึงข้อมูลผ่าน response.parsed Direct Object ป้องกันปัญหา string parsing
+                    parsed_data: AccountingDocumentList = response.parsed
+                    
+                    if parsed_data and parsed_data.documents:
+                        # แปลง Pydantic Objects เป็น List of Dicts
+                        docs_list = [item.model_dump() for item in parsed_data.documents]
                         df = pd.DataFrame(docs_list)
+                        
                         expected_cols = ["doc_type", "date", "no", "vendor_name", "vendor_tax_id", "branch", "description", "amount", "vat", "total", "remark"]
                         df = df.reindex(columns=[c for c in expected_cols if c in df.columns])
                         
-                        # บันทึกลง Session State
                         st.session_state.extracted_df = df
                         st.success(f"✅ วิเคราะห์เสร็จสิ้น! พบทั้งหมด {len(df)} รายการ")
                     else:
@@ -111,7 +118,6 @@ if api_key:
                 except Exception as e:
                     st.error(f"❌ เกิดข้อผิดพลาดในการประมวลผล: {str(e)}")
 
-    # แสดงผลและปุ่มดาวน์โหลด (ดึงข้อมูลจาก Session State)
     if st.session_state.extracted_df is not None:
         st.dataframe(st.session_state.extracted_df, use_container_width=True)
         
