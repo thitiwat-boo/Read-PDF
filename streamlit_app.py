@@ -406,4 +406,4 @@ if df is not None and not df.empty:
 
     st.subheader("📋 รายการเอกสาร (แก้ไขตัวเลขได้ก่อนดาวน์โหลด)")
 
-    edited = st.data_editor(df, use_container_width=True, num_rows="dynamic",
+    edited = st.data_editor(df, use_container_width=True, num_rows="dynamic", key="editor")
