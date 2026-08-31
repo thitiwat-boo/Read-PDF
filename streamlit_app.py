@@ -9,7 +9,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-# --- 1. Schema บังคับ Type ตัวเลขให้เป็น Float แน่นอน ---
+# --- 1. Schema กำหนดโครงสร้างข้อมูลให้แม่นยำ ---
 class AccountingItem(BaseModel):
     doc_type: str = Field(description="ประเภทเอกสาร (ใบกำกับภาษี, ใบเสร็จรับเงิน, ใบแจ้งหนี้, ใบส่งของ, หรือ อื่นๆ)")
     date: str = Field(description="วันที่เอกสาร (รูปแบบ DD/MM/YYYY หรือตามที่ปรากฏ)")
@@ -30,7 +30,7 @@ class AccountingDocumentList(BaseModel):
 # --- 2. ตั้งค่าหน้าเว็บ ---
 st.set_page_config(page_title="Tax Invoice Extractor", page_icon="🧾", layout="wide")
 st.title("🧾 PDF Invoice & Receipt Extractor (Accuracy Focus)")
-st.markdown("ระบบอ่านใบกำกับภาษีและเอกสารบัญชี เน้นความแม่นยำสูงด้วย Gemini 2.5 Pro")
+st.markdown("ระบบอ่านใบกำกับภาษีและเอกสารบัญชี เน้นความแม่นยำสูง")
 
 if "extracted_df" not in st.session_state:
     st.session_state.extracted_df = None
@@ -56,9 +56,9 @@ if api_key:
     if uploaded_file is not None:
         if st.button("🚀 เริ่มสกัดข้อมูลบัญชี (เน้นความแม่นยำ)", type="primary"):
             uploaded_api_file = None
-            with st.spinner("🧠 กำลังวิเคราะห์ข้อมูลด้วย Gemini Pro (ใช้เวลาสักครู่เพื่อความแม่นยำ)..."):
+            with st.spinner("🧠 กำลังวิเคราะห์ข้อมูลเอกสาร..."):
                 try:
-                    # อัปโหลดเข้า File API ช่วยให้อ่าน PDF ได้ครบถ้วนทุกหน้า
+                    # อัปโหลดเข้า File API ช่วยให้อ่าน PDF ขนาดใหญ่ได้ครบทุกหน้า
                     uploaded_api_file = client.files.upload(
                         file=io.BytesIO(uploaded_file.read()),
                         config=types.UploadFileConfig(mime_type='application/pdf')
@@ -73,14 +73,13 @@ if api_key:
                     4. หากเอกสารมีหลายหน้าหรือหลายใบใน PDF เดียว ให้สกัดแยกออกเป็น List ให้ครบทุกใบ
                     """
 
-                    # ตั้งค่า temperature = 0.0 เพื่อลดการสุ่ม ให้โมเดลอ่านตามจริง 100%
                     config = types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=AccountingDocumentList,
-                        temperature=0.0,
+                        temperature=0.0,  # ปรับเป็น 0.0 เพื่อให้สกัดข้อมูลตามจริง ไม่สุ่ม
                     )
 
-                    # 1. ใช้ gemini-2.5-pro เป็นหลักเพื่อความแม่นยำสูงสุด
+                    # 1. ลองใช้ gemini-2.5-pro เพื่อความแม่นยำสูงสุด
                     try:
                         response = client.models.generate_content(
                             model='gemini-2.5-pro',
@@ -88,10 +87,10 @@ if api_key:
                             config=config
                         )
                     except Exception as e:
-                        # 2. ถ้า Pro ไม่พร้อม/คิวแน่น ให้สลับมาใช้ 2.5-flash-lite สำรอง
-                        st.warning("⚠️ โมเดล Pro ไม่พร้อมใช้งาน กำลังสลับไปใช้ gemini-2.5-flash-lite ประมวลผลสำรอง...")
+                        # 2. ถ้า Pro คิวแน่น/ไม่พร้อม ให้สลับมาใช้ gemini-2.0-flash สำรองทันที (แก้ปัญหา 404)
+                        st.warning("⚠️ กำลังสลับไปใช้ gemini-2.0-flash ประมวลผลสำรอง...")
                         response = client.models.generate_content(
-                            model='gemini-2.5-flash-lite',
+                            model='gemini-2.0-flash',
                             contents=[uploaded_api_file, prompt],
                             config=config
                         )
