@@ -54,6 +54,12 @@ with st.sidebar:
 def r2(x):
     return None if x is None else round(float(x), 2)
 
+def to_excel(df_data: pd.DataFrame) -> bytes:
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        df_data.to_excel(writer, index=False, sheet_name='Tax_Report')
+    return output.getvalue()
+
 def reconcile(d: dict, rate: float, tol: float, auto: bool) -> dict:
     a, v, t = d.get("amount"), d.get("vat"), d.get("total")
     note = ""
@@ -212,3 +218,13 @@ if df is not None and not df.empty:
 
     st.subheader("📋 รายการเอกสาร (แก้ไขตัวเลขได้ก่อนดาวน์โหลด)")
     edited = st.data_editor(df, use_container_width=True, num_rows="dynamic", key="editor")
+
+    # 📥 ปุ่มดาวน์โหลด Excel (.xlsx)
+    excel_data = to_excel(edited)
+    st.download_button(
+        label="📥 ดาวน์โหลดไฟล์ Excel (.xlsx)",
+        data=excel_data,
+        file_name=f"Tax_Accounting_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary"
+    )
