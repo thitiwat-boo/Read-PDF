@@ -88,9 +88,9 @@ if api_key:
                         )
                     except Exception as e:
                         # 2. ถ้า Pro คิวแน่น/ไม่พร้อม ให้สลับมาใช้ gemini-2.0-flash สำรองทันที (แก้ปัญหา 404)
-                        st.warning("⚠️ กำลังสลับไปใช้ gemini-2.0-flash ประมวลผลสำรอง...")
+                        st.warning("⚠️ กำลังสลับไปใช้ gemini-3.6-flash ประมวลผลสำรอง...")
                         response = client.models.generate_content(
-                            model='gemini-2.0-flash',
+                            model='gemini-3.6-flash',
                             contents=[uploaded_api_file, prompt],
                             config=config
                         )
