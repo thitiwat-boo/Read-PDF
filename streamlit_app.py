@@ -1,149 +1,409 @@
 import io
+
+import json
+
 import time
+
 from datetime import datetime
+
 from typing import Optional
 
+
 import pandas as pd
+
 import streamlit as st
+
 from google import genai
+
 from google.genai import types
+
 from google.genai.errors import APIError
+
 from pydantic import BaseModel, Field
 
-# --- 1. Schema กำหนดโครงสร้างข้อมูล ---
+
+# ============================================================ 1. Schema
+
 class AccountingItem(BaseModel):
+
     doc_type: str = Field(description="ประเภทเอกสาร (ใบกำกับภาษี, ใบเสร็จรับเงิน, ใบแจ้งหนี้, ใบส่งของ, หรือ อื่นๆ)")
+
     date: str = Field(description="วันที่เอกสาร (รูปแบบ DD/MM/YYYY หรือตามที่ปรากฏ)")
+
     no: str = Field(description="เลขที่เอกสาร / เลขที่ใบกำกับภาษี")
+
     vendor_name: str = Field(description="ชื่อผู้ขาย/ผู้ออกเอกสารเท่านั้น (ห้ามใช้ชื่อผู้ซื้อ)")
+
     vendor_tax_id: str = Field(description="เลขประจำตัวผู้เสียภาษีผู้ขาย 13 หลัก")
+
     branch: str = Field(description="สาขาผู้ขาย (เช่น สำนักงานใหญ่ หรือ 00000)")
+
+    expense_category: str = Field(description="หมวดค่าใช้จ่ายทางบัญชี เช่น ค่าน้ำมัน, ค่าเดินทาง, วัสดุสิ้นเปลือง, ค่าบริการ, ค่าสาธารณูปโภค, ซื้อสินค้า")
+
     description: str = Field(description="สรุปคำอธิบายรายการ/ชื่อสินค้า/ค่าบริการ เพื่อใช้ลงบัญชี")
-    amount: Optional[float] = Field(default=0.0, description="จำนวนเงินมูลค่าสินค้า/บริการก่อนภาษี (ตัวเลขล้วน เช่น 1000.00)")
-    vat: Optional[float] = Field(default=0.0, description="จำนวนเงินภาษีมูลค่าเพิ่ม VAT (ตัวเลขล้วน เช่น 70.00)")
-    total: Optional[float] = Field(default=0.0, description="จำนวนเงินรวมทั้งสิ้น (ตัวเลขล้วน เช่น 1070.00)")
+
+    amount: Optional[float] = Field(default=None, description="มูลค่าสินค้า/บริการก่อนภาษี (ตัวเลขล้วน) หากไม่ปรากฏบนเอกสารให้ใส่ null")
+
+    vat: Optional[float] = Field(default=None, description="ภาษีมูลค่าเพิ่ม VAT (ตัวเลขล้วน) หากไม่ปรากฏให้ใส่ null")
+
+    total: Optional[float] = Field(default=None, description="จำนวนเงินรวมทั้งสิ้น (ตัวเลขล้วน) หากไม่ปรากฏให้ใส่ null")
+
+    wht: Optional[float] = Field(default=None, description="ภาษีหัก ณ ที่จ่าย ถ้ามี ไม่มีให้ใส่ null")
+
+    vat_type: str = Field(description="ประเภทภาษี: 'แยก VAT', 'รวม VAT', 'ไม่มี VAT' หรือ 'ไม่ระบุ'")
+
     remark: Optional[str] = Field(default="", description="หมายเหตุ/ข้อความลายมือ/เลข PU ที่เขียนเพิ่มบนเอกสาร")
 
+
+
 class AccountingDocumentList(BaseModel):
+
     documents: list[AccountingItem]
 
 
-# --- 2. ตั้งค่าหน้าเว็บ ---
+
+# ============================================================ 2. หน้าเว็บ
+
 st.set_page_config(page_title="Tax Invoice Extractor", page_icon="🧾", layout="wide")
-st.title("🧾 PDF Invoice & Receipt Extractor (Accuracy Focus)")
-st.markdown("ระบบอ่านใบกำกับภาษีและเอกสารบัญชี เน้นความแม่นยำสูง")
 
-if "extracted_df" not in st.session_state:
-    st.session_state.extracted_df = None
+st.title("🧾 สแกนเอกสาร PDF → ค่าใช้จ่าย & แยก VAT")
 
-# --- 3. Sidebar ---
+st.caption("อ่านใบกำกับภาษี/ใบเสร็จด้วย Gemini แล้วแยกฐานภาษี VAT และยอดรวม พร้อมตรวจยอด")
+
+
+st.session_state.setdefault("df", None)
+
+
+MODEL_CHAIN = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
+
+
 with st.sidebar:
-    st.header("🔑 เปิดใช้งานระบบ (API Key)")
-    api_key = st.text_input("ใส่ Gemini API Key ของคุณ", type="password")
-    st.info("ขอ API Key ได้ที่: [aistudio.google.com](https://aistudio.google.com)")
 
-def to_excel(df_data: pd.DataFrame) -> bytes:
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        df_data.to_excel(writer, index=False, sheet_name='Tax_Accounting_Report')
-    return output.getvalue()
+    st.header("🔑 ตั้งค่า")
 
-# ฟังก์ชันยิง API พร้อมระบบ Retry เมื่อเจอ 503
-def generate_with_retry(client, model_name, contents, config, max_retries=3):
-    for attempt in range(max_retries):
-        try:
-            return client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config
-            )
-        except APIError as e:
-            if e.code == 503 and attempt < max_retries - 1:
-                wait_time = (attempt + 1) * 3
-                st.info(f"⏳ โมเดล {model_name} คิวแน่น (503) กำลังลองใหม่อีกครั้งใน {wait_time} วินาที... (ครั้งที่ {attempt + 1}/{max_retries})")
-                time.sleep(wait_time)
+    api_key = st.text_input("Gemini API Key", type="password",
+
+                            value=st.secrets.get("GEMINI_API_KEY", ""))
+
+    st.caption("ขอคีย์ได้ที่ [aistudio.google.com](https://aistudio.google.com)")
+
+    st.divider()
+
+    vat_rate = st.number_input("อัตรา VAT (%)", 0.0, 30.0, 7.0, 0.5) / 100
+
+    auto_fill = st.checkbox("เติมตัวเลขที่ขาดอัตโนมัติ", value=True,
+
+                            help="เช่น มีแต่ยอดรวม จะถอด VAT ย้อนกลับให้")
+
+    tolerance = st.number_input("ค่าคลาดเคลื่อนที่ยอมรับ (บาท)", 0.0, 50.0, 1.0, 0.5)
+
+
+
+# ============================================================ 3. Helper
+
+def r2(x):
+
+    return None if x is None else round(float(x), 2)
+
+
+
+def reconcile(d: dict, rate: float, tol: float, auto: bool) -> dict:
+
+    """เติมค่าที่ขาด + ตรวจว่า ฐานภาษี + VAT = ยอดรวม"""
+
+    a, v, t = d.get("amount"), d.get("vat"), d.get("total")
+
+    note = ""
+
+
+    if auto:
+
+        if a is not None and v is not None and t is None:
+
+            t, note = a + v, "คำนวณยอดรวม"
+
+        elif t is not None and v is not None and a is None:
+
+            a, note = t - v, "คำนวณฐานภาษี"
+
+        elif t is not None and a is not None and v is None:
+
+            v, note = t - a, "คำนวณ VAT"
+
+        elif t is not None and a is None and v is None:
+
+            if d.get("vat_type") == "ไม่มี VAT":
+
+                a, v, note = t, 0.0, "เอกสารไม่มี VAT"
+
             else:
-                raise e
+
+                a = t / (1 + rate)
+
+                v, note = t - a, "ถอด VAT จากยอดรวม"
+
+        elif a is not None and t is None and v is None:
+
+            v = a * rate
+
+            t, note = a + v, "คำนวณ VAT จากฐานภาษี"
+
+
+    d["amount"], d["vat"], d["total"] = r2(a), r2(v), r2(t)
+
+    d["vat_rate"] = round(v / a * 100, 2) if a else None
+
+
+    if None not in (d["amount"], d["vat"], d["total"]):
+
+        diff = abs(d["amount"] + d["vat"] - d["total"])
+
+        d["status"] = f"⚠️ ยอดไม่ตรง (ต่าง {diff:,.2f})" if diff > tol else (f"✅ {note}" if note else "✅ ผ่าน")
+
+    else:
+
+        d["status"] = "⚠️ ข้อมูลไม่ครบ"
+
+    return d
+
+
+
+def is_retryable(e: Exception) -> bool:
+
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+
+    if code in (429, 500, 502, 503, 504):
+
+        return True
+
+    return any(s in str(e) for s in ("429", "503", "500", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded"))
+
+
+
+def generate_smart(client, contents, config, log):
+
+    """ไล่โมเดลใน MODEL_CHAIN + retry แบบ exponential backoff"""
+
+    last_err = None
+
+    for model in MODEL_CHAIN:
+
+        for attempt in range(3):
+
+            try:
+
+                log.write(f"🧠 กำลังใช้ {model} …")
+
+                return client.models.generate_content(model=model, contents=contents, config=config)
+
+            except (APIError, Exception) as e:
+
+                last_err = e
+
+                if is_retryable(e) and attempt < 2:
+
+                    wait = 2 ** attempt * 2
+
+                    log.write(f"⏳ {model} คิวแน่น รออีก {wait}s (ครั้งที่ {attempt+1}/3)")
+
+                    time.sleep(wait)
+
+                else:
+
+                    break
+
+        log.write(f"↪️ สลับจาก {model} ไปโมเดลถัดไป")
+
+    raise last_err
+
+
+
+def parse_response(response) -> list[dict]:
+
+    """อ่านผลลัพธ์ แม้ .parsed จะว่าง"""
+
+    if getattr(response, "parsed", None) and response.parsed.documents:
+
+        return [i.model_dump() for i in response.parsed.documents]
+
+    try:
+
+        raw = json.loads(response.text)
+
+        return raw.get("documents", raw if isinstance(raw, list) else [])
+
+    except Exception:
+
+        return []
+
+
+
+PROMPT = """คุณเป็นนักบัญชีผู้เชี่ยวชาญด้านภาษีมูลค่าเพิ่มของไทย
+
+ตรวจอ่านเอกสารบัญชีใน PDF นี้อย่างละเอียดทุกหน้า แล้วสกัดข้อมูลตาม schema
+
+
+ข้อบังคับเรื่องตัวเลข (สำคัญที่สุด):
+
+1. amount / vat / total ให้ดึงเฉพาะตัวเลขที่ "ปรากฏจริง" บนเอกสาร ห้ามคำนวณเองหรือเดา
+
+2. ถ้าช่องไหนไม่ปรากฏบนเอกสาร ให้ใส่ null (ห้ามใส่ 0 แทนการไม่มีข้อมูล)
+
+3. ตัด comma ออก แปลงเป็น float เช่น 1,500.50 -> 1500.50
+
+4. amount = มูลค่าก่อนภาษี, vat = ภาษีมูลค่าเพิ่ม, total = จำนวนเงินรวมทั้งสิ้น
+
+5. ถ้าเอกสารระบุ "ราคารวมภาษีมูลค่าเพิ่มแล้ว" ให้ vat_type = "รวม VAT"
+
+   ถ้าแสดง VAT แยกบรรทัด ให้ = "แยก VAT"; ถ้าเป็นบิลเงินสด/ผู้ขายไม่จด VAT ให้ = "ไม่มี VAT"
+
+6. ถ้ามีภาษีหัก ณ ที่จ่าย ให้ใส่ใน wht
+
+
+ข้อบังคับอื่น:
+
+7. vendor_name = ผู้ออกเอกสาร/ผู้ขาย เท่านั้น (ดูหัวกระดาษ/ตราประทับ) ห้ามใช้ชื่อผู้ซื้อ
+
+8. expense_category ให้จัดหมวดค่าใช้จ่ายตามเนื้อรายการ
+
+9. ถ้า PDF มีหลายใบ ให้แยกเป็นรายการใน list ให้ครบทุกใบ
+
+10. ข้อความลายมือ/เลข PU ที่เขียนเพิ่ม ให้ใส่ใน remark
+
+"""
+
+
+COLS = {
+
+    "source_file": "ไฟล์", "doc_type": "ประเภท", "date": "วันที่", "no": "เลขที่เอกสาร",
+
+    "vendor_name": "ผู้ขาย", "vendor_tax_id": "เลขผู้เสียภาษี", "branch": "สาขา",
+
+    "expense_category": "หมวดค่าใช้จ่าย", "description": "รายละเอียด",
+
+    "amount": "ฐานภาษี (ก่อน VAT)", "vat": "VAT", "wht": "หัก ณ ที่จ่าย",
+
+    "total": "รวมทั้งสิ้น", "vat_rate": "อัตรา %", "vat_type": "ชนิดภาษี",
+
+    "status": "สถานะ", "remark": "หมายเหตุ",
+
+}
+
+
+
+# ============================================================ 4. ประมวลผล
+
+if not api_key:
+
+    st.warning("👈 กรุณาใส่ Gemini API Key ที่แถบด้านซ้ายก่อนครับ")
+
+    st.stop()
+
+
+client = genai.Client(api_key=api_key)
+
+files = st.file_uploader("เลือกไฟล์ PDF (เลือกได้หลายไฟล์)", type=["pdf"],
+
+                         accept_multiple_files=True)
+
+
+if files and st.button("🚀 เริ่มสกัดข้อมูล", type="primary"):
+
+    rows, prog, log = [], st.progress(0.0), st.empty()
+
+    config = types.GenerateContentConfig(
+
+        response_mime_type="application/json",
+
+        response_schema=AccountingDocumentList,
+
+        temperature=0.0,
+
+    )
+
+
+    for i, f in enumerate(files, 1):
+
+        api_file = None
+
+        log.write(f"📄 กำลังอ่าน **{f.name}** ({i}/{len(files)})")
+
+        try:
+
+            api_file = client.files.upload(
+
+                file=io.BytesIO(f.getvalue()),          # getvalue() -> อ่านซ้ำได้
+
+                config=types.UploadFileConfig(mime_type="application/pdf"),
+
+            )
+
+            resp = generate_smart(client, [api_file, PROMPT], config, log)
+
+            docs = parse_response(resp)
+
+
+            if not docs:
+
+                st.warning(f"⚠️ ไม่พบข้อมูลใน {f.name}")
+
+            for d in docs:
+
+                d["source_file"] = f.name
+
+                rows.append(reconcile(d, vat_rate, tolerance, auto_fill))
+
+
         except Exception as e:
-            raise e
 
+            st.error(f"❌ {f.name}: {e}")
 
-# --- 4. ส่วนประมวลผล ---
-if api_key:
-    client = genai.Client(api_key=api_key)
-    uploaded_file = st.file_uploader("เลือกไฟล์ PDF เอกสารบัญชี", type=["pdf"])
+        finally:
 
-    if uploaded_file is not None:
-        if st.button("🚀 เริ่มสกัดข้อมูลบัญชี (เน้นความแม่นยำ)", type="primary"):
-            uploaded_api_file = None
-            with st.spinner("🧠 กำลังวิเคราะห์ข้อมูลเอกสาร (อาจใช้เวลาสักครู่ตามขนาดไฟล์)..."):
+            if api_file:
+
                 try:
-                    uploaded_api_file = client.files.upload(
-                        file=io.BytesIO(uploaded_file.read()),
-                        config=types.UploadFileConfig(mime_type='application/pdf')
-                    )
 
-                    prompt = """คุณเป็นนักบัญชีผู้เชี่ยวชาญ ทำการตรวจอ่านเอกสารบัญชีจาก PDF นี้อย่างรายละเอียดทุกหน้า
-                    
-                    ข้อบังคับเน้นความถูกต้องของตัวเลข:
-                    1. 'amount', 'vat', 'total' ดึงเฉพาะตัวเลขที่ปรากฏจริงบนหน้าเอกสารเท่านั้น ห้ามคิดคำนวณเองหรือเดาขึ้นมาเด็ดขาด
-                    2. ตัดเครื่องหมาย comma (,) ออก และแปลงตัวเลขเป็น float (เช่น 1,500.50 ให้ใส่ 1500.50)
-                    3. 'vendor_name' ต้องเป็นชื่อผู้ออกใบกำกับภาษี/ผู้ขาย เท่านั้น (ดูจากหัวกระดาษหรือตราประทับ)
-                    4. หากเอกสารมีหลายหน้าหรือหลายใบใน PDF เดียว ให้สกัดแยกออกเป็น List ให้ครบทุกใบ
-                    """
+                    client.files.delete(name=api_file.name)
 
-                    config = types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=AccountingDocumentList,
-                        temperature=0.0,
-                    )
+                except Exception:
 
-                    # 1. ลอง gemini-2.5-pro พร้อม Retry
-                    try:
-                        response = generate_with_retry(
-                            client, 'gemini-2.5-pro', [uploaded_api_file, prompt], config
-                        )
-                    except Exception as e:
-                        # 2. ถ้า Pro ไม่ไหวจริงๆ ให้สลับมา gemini-3.5-flash พร้อม Retry
-                        st.warning("⚠️ โมเดล Pro คิวแน่นเกินไป กำลังสลับไปใช้ gemini-3.5-flash ประมวลผลสำรอง...")
-                        response = generate_with_retry(
-                            client, 'gemini-3.5-flash', [uploaded_api_file, prompt], config
-                        )
+                    pass
 
-                    parsed_data: AccountingDocumentList = response.parsed
-                    
-                    if parsed_data and parsed_data.documents:
-                        docs_list = [item.model_dump() for item in parsed_data.documents]
-                        df = pd.DataFrame(docs_list)
-                        
-                        expected_cols = ["doc_type", "date", "no", "vendor_name", "vendor_tax_id", "branch", "description", "amount", "vat", "total", "remark"]
-                        df = df.reindex(columns=[c for c in expected_cols if c in df.columns])
-                        
-                        st.session_state.extracted_df = df
-                        st.success(f"✅ วิเคราะห์เสร็จสิ้น! พบทั้งหมด {len(df)} รายการ")
-                    else:
-                        st.warning("⚠️ ไม่พบข้อมูลเอกสารในไฟล์ที่อัปโหลด")
+            prog.progress(i / len(files))
 
-                except Exception as e:
-                    st.error(f"❌ เกิดข้อผิดพลาดในการประมวลผล: {str(e)}")
-                
-                finally:
-                    if uploaded_api_file:
-                        try:
-                            client.files.delete(name=uploaded_api_file.name)
-                        except Exception:
-                            pass
 
-    if st.session_state.extracted_df is not None:
-        st.dataframe(st.session_state.extracted_df, use_container_width=True)
-        
-        excel_data = to_excel(st.session_state.extracted_df)
-        st.download_button(
-            label="📥 ดาวน์โหลดไฟล์ Excel (.xlsx)",
-            data=excel_data,
-            file_name=f"Accounting_Tax_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="secondary"
-        )
-else:
-    st.warning("👈 กรุณาใส่ API Key ที่แถบด้านซ้ายก่อนครับ")
+    log.empty()
+
+    if rows:
+
+        df = pd.DataFrame(rows).reindex(columns=list(COLS)).rename(columns=COLS)
+
+        st.session_state.df = df
+
+        st.success(f"✅ เสร็จสิ้น! สกัดได้ {len(df)} รายการ จาก {len(files)} ไฟล์")
+
+
+
+# ============================================================ 5. แสดงผล
+
+df = st.session_state.df
+
+if df is not None and not df.empty:
+
+    base, vat_sum, total = df["ฐานภาษี (ก่อน VAT)"].sum(), df["VAT"].sum(), df["รวมทั้งสิ้น"].sum()
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("ฐานภาษีรวม", f"{base:,.2f} ฿")
+
+    c2.metric("VAT รวม (ภาษีซื้อ)", f"{vat_sum:,.2f} ฿")
+
+    c3.metric("ยอดรวมทั้งสิ้น", f"{total:,.2f} ฿")
+
+    c4.metric("ต้องตรวจสอบ", f"{df['สถานะ'].str.startswith('⚠️').sum()} รายการ")
+
+
+    st.subheader("📋 รายการเอกสาร (แก้ไขตัวเลขได้ก่อนดาวน์โหลด)")
+
+    edited = st.data_editor(df, use_container_width=True, num_rows="dynamic",
