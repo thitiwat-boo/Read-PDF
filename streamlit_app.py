@@ -7,9 +7,10 @@ import pandas as pd
 import streamlit as st
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 from pydantic import BaseModel, Field
 
-# --- 1. Schema กำหนดโครงสร้างข้อมูลให้แม่นยำ ---
+# --- 1. Schema กำหนดโครงสร้างข้อมูล ---
 class AccountingItem(BaseModel):
     doc_type: str = Field(description="ประเภทเอกสาร (ใบกำกับภาษี, ใบเสร็จรับเงิน, ใบแจ้งหนี้, ใบส่งของ, หรือ อื่นๆ)")
     date: str = Field(description="วันที่เอกสาร (รูปแบบ DD/MM/YYYY หรือตามที่ปรากฏ)")
@@ -47,6 +48,25 @@ def to_excel(df_data: pd.DataFrame) -> bytes:
         df_data.to_excel(writer, index=False, sheet_name='Tax_Accounting_Report')
     return output.getvalue()
 
+# ฟังก์ชันยิง API พร้อมระบบ Retry เมื่อเจอ 503
+def generate_with_retry(client, model_name, contents, config, max_retries=3):
+    for attempt in range(max_retries):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config
+            )
+        except APIError as e:
+            if e.code == 503 and attempt < max_retries - 1:
+                wait_time = (attempt + 1) * 3
+                st.info(f"⏳ โมเดล {model_name} คิวแน่น (503) กำลังลองใหม่อีกครั้งใน {wait_time} วินาที... (ครั้งที่ {attempt + 1}/{max_retries})")
+                time.sleep(wait_time)
+            else:
+                raise e
+        except Exception as e:
+            raise e
+
 
 # --- 4. ส่วนประมวลผล ---
 if api_key:
@@ -56,15 +76,14 @@ if api_key:
     if uploaded_file is not None:
         if st.button("🚀 เริ่มสกัดข้อมูลบัญชี (เน้นความแม่นยำ)", type="primary"):
             uploaded_api_file = None
-            with st.spinner("🧠 กำลังวิเคราะห์ข้อมูลเอกสาร..."):
+            with st.spinner("🧠 กำลังวิเคราะห์ข้อมูลเอกสาร (อาจใช้เวลาสักครู่ตามขนาดไฟล์)..."):
                 try:
-                    # อัปโหลดเข้า File API ช่วยให้อ่าน PDF ขนาดใหญ่ได้ครบทุกหน้า
                     uploaded_api_file = client.files.upload(
                         file=io.BytesIO(uploaded_file.read()),
                         config=types.UploadFileConfig(mime_type='application/pdf')
                     )
 
-                    prompt = """คุณเป็นนักบัญชีผู้เชี่ยวชาญ ทำการตรวจอ่านเอกสารบัญชีจาก PDF นี้อย่างละเอียดทุกหน้า
+                    prompt = """คุณเป็นนักบัญชีผู้เชี่ยวชาญ ทำการตรวจอ่านเอกสารบัญชีจาก PDF นี้อย่างรายละเอียดทุกหน้า
                     
                     ข้อบังคับเน้นความถูกต้องของตัวเลข:
                     1. 'amount', 'vat', 'total' ดึงเฉพาะตัวเลขที่ปรากฏจริงบนหน้าเอกสารเท่านั้น ห้ามคิดคำนวณเองหรือเดาขึ้นมาเด็ดขาด
@@ -76,23 +95,19 @@ if api_key:
                     config = types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=AccountingDocumentList,
-                        temperature=0.0,  # ปรับเป็น 0.0 เพื่อให้สกัดข้อมูลตามจริง ไม่สุ่ม
+                        temperature=0.0,
                     )
 
-                    # 1. ลองใช้ gemini-2.5-pro เพื่อความแม่นยำสูงสุด
+                    # 1. ลอง gemini-2.5-pro พร้อม Retry
                     try:
-                        response = client.models.generate_content(
-                            model='gemini-2.5-pro',
-                            contents=[uploaded_api_file, prompt],
-                            config=config
+                        response = generate_with_retry(
+                            client, 'gemini-2.5-pro', [uploaded_api_file, prompt], config
                         )
                     except Exception as e:
-                        # 2. ถ้า Pro คิวแน่น/ไม่พร้อม ให้สลับมาใช้ gemini-2.0-flash สำรองทันที (แก้ปัญหา 404)
-                        st.warning("⚠️ กำลังสลับไปใช้ gemini-3.6-flash ประมวลผลสำรอง...")
-                        response = client.models.generate_content(
-                            model='gemini-3.6-flash',
-                            contents=[uploaded_api_file, prompt],
-                            config=config
+                        # 2. ถ้า Pro ไม่ไหวจริงๆ ให้สลับมา gemini-3.5-flash พร้อม Retry
+                        st.warning("⚠️ โมเดล Pro คิวแน่นเกินไป กำลังสลับไปใช้ gemini-3.5-flash ประมวลผลสำรอง...")
+                        response = generate_with_retry(
+                            client, 'gemini-3.5-flash', [uploaded_api_file, prompt], config
                         )
 
                     parsed_data: AccountingDocumentList = response.parsed
